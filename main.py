@@ -295,9 +295,11 @@ def solve_case(ws, vs, W, sumW, sumV):
 
 
 def main():
-    names = os.listdir("/input")
+    indir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    names = os.listdir(indir)
     name = names[0]
-    with open("/input/" + name, "rb") as f:
+    with open(indir + "/" + name, "rb") as f:
         data = f.read()
     nums = list(map(int, data.split()))
     out = []
@@ -321,9 +323,9 @@ def main():
                 sumW += w
                 sumV += v
         out.append(str(solve_case(ws, vs, W, sumW, sumV)))
-    os.makedirs("/output", exist_ok=True)
+    os.makedirs(outdir, exist_ok=True)
     stem = name[:-3] if name.endswith(".in") else name
-    with open("/output/" + stem + ".out", "w") as f:
+    with open(outdir + "/" + stem + ".out", "w") as f:
         f.write("\n".join(out) + "\n")
 
 
