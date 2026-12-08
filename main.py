@@ -148,6 +148,73 @@ def val_swar(ws, vs, W, sumV, sumW):
     return ((le.bit_length() - 1) // F) * g
 
 
+def val_dc(ws, vs, W, sumV, sumW):
+    # Value DP by divide-and-conquer optimization. Per value class v with
+    # weights sorted ascending, taking k items costs the prefix sum P[k];
+    # P is convex, so the transition matrix dp[r+sv] + P[t-s] is Monge and
+    # its argmin is monotone in t: each residue class r (mod v) is filled
+    # in O((S/v) log) evaluations instead of one SWAR shift per item.
+    from math import gcd
+
+    g = 0
+    for v in set(vs):
+        g = gcd(g, v)
+        if g == 1:
+            break
+    S = sumV
+    if g > 1:
+        S //= g
+        vs = [v // g for v in vs]
+    groups = {}
+    for w, v in zip(ws, vs):
+        if v in groups:
+            groups[v].append(w)
+        else:
+            groups[v] = [w]
+    INF = 10 ** 30
+    dp = [INF] * (S + 1)
+    dp[0] = 0
+    for v, lst in groups.items():
+        lst.sort()
+        K = S // v
+        if K > len(lst):
+            K = len(lst)
+        P = [0] * (K + 1)
+        for k in range(K):
+            P[k + 1] = P[k] + lst[k]
+        ndp = dp[:]
+        for r in range(v):
+            tmax = (S - r) // v
+            if tmax < 0:
+                continue
+            # D&C over t: ndp[r+tv] = min over s in [t-K, t] of dp[r+sv]+P[t-s]
+            stack = [(0, tmax, 0, tmax)]
+            while stack:
+                tlo, thi, slo, shi = stack.pop()
+                if tlo > thi:
+                    continue
+                t = (tlo + thi) // 2
+                s0 = slo if slo > t - K else t - K
+                s1 = shi if shi < t else t
+                best = INF
+                bs = s0
+                base = r
+                for s in range(s0, s1 + 1):
+                    cand = dp[base + s * v] + P[t - s]
+                    if cand < best:
+                        best = cand
+                        bs = s
+                if best < ndp[base + t * v]:
+                    ndp[base + t * v] = best
+                stack.append((tlo, t - 1, slo, bs))
+                stack.append((t + 1, thi, bs, shi))
+        dp = ndp
+    for x in range(S, -1, -1):
+        if dp[x] <= W:
+            return x * g
+    return 0
+
+
 def bb(ws, vs, W, budget):
     # Exact DFS branch-and-bound with a fractional-knapsack upper bound.
     # Items are ordered by efficiency with an exact adjacent-inversion fix
@@ -374,6 +441,13 @@ def solve_case(ws, vs, W, sumW, sumV):
     if sw_us is not None:
         if val_us is None or (cap_us is not None and cap_us <= val_us):
             return cap_swar(ws, vs, W, sumV)
+        # Value DP: D&C optimization wins when there are few value classes
+        # and many items per class (its cost grows with S * classes, the
+        # SWAR cost with steps * S * F).
+        distinct_v = len(set(vs))
+        dc_us = sumV * distinct_v * 0.45
+        if dc_us < val_us * 0.6:
+            return val_dc(ws, vs, W, sumV, sumW)
         return val_swar(ws, vs, W, sumV, sumW)
     if n <= 36:
         return mitm(ws, vs, W)
