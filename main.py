@@ -1,110 +1,117 @@
 import os
-from math import gcd
+
+_CAP_CACHE = {}
+_VAL_CACHE = {}
 
 
-def cap_dp(ws, vs, W, sumV):
+def _gcd(a, b):
+    while b:
+        a, b = b, a % b
+    return a
+
+
+def cap_dp(groups, W, sumV):
     # SWAR field-packed DP over capacities: field c = best value with weight <= c.
-    # Items grouped by weight; per class, prefix shifts take the k best values.
+    # groups: weight -> values sorted descending. Per class, prefix shifts take
+    # the k best values, so steps = sum over classes of min(count, W // w).
     g = 0
-    for w in ws:
-        g = gcd(g, w)
+    for w in groups:
+        g = _gcd(g, w)
         if g == 1:
             break
     if g > 1:
         W //= g
-        ws = [w // g for w in ws]
-    groups = {}
-    for w, v in zip(ws, vs):
-        if w in groups:
-            groups[w].append(v)
-        else:
-            groups[w] = [v]
-    F = sumV.bit_length() + 2
+        groups = {w // g: lst for w, lst in groups.items()}
+    F = sumV.bit_length() + 1
     if F < 8:
         F = 8
-    NF = W + 1
-    FM = (1 << F) - 1
-    MASK = (1 << (NF * F)) - 1
-    REP = MASK // FM
-    H = REP << (F - 1)
+    key = (W, F)
+    setup = _CAP_CACHE.get(key)
+    if setup is None:
+        NF = W + 1
+        FM = (1 << F) - 1
+        MASK = (1 << (NF * F)) - 1
+        REP = MASK // FM
+        setup = (MASK, REP, REP << (F - 1), FM)
+        _CAP_CACHE[key] = setup
+    MASK, REP, H, FM = setup
     Fm1 = F - 1
     dp = 0
     for w, lst in groups.items():
-        lst.sort(reverse=True)
         K = W // w
         if K > len(lst):
             K = len(lst)
-        sh = dp
-        repk = REP
-        pref = 0
         step = w * F
+        t = dp
         base = dp
+        shift = 0
         for k in range(K):
-            pref += lst[k]
-            sh <<= step
-            repk = (repk << step) & MASK
-            cand = (sh + pref * repk) & MASK
-            t = (base | H) - cand
-            m = ((t & H) >> Fm1) * FM
-            base = (base & m) | (cand & ~m)
+            t += lst[k] * REP
+            shift += step
+            cand = (t << shift) & MASK
+            m = (((base | H) - cand) & H) >> Fm1
+            m *= FM
+            base = cand ^ ((base ^ cand) & m)
         dp = base
     return (dp >> (W * F)) & FM
 
 
-def val_dp(ws, vs, W, sumV, sumW):
+def val_dp(groups, W, sumV, sumW):
     # SWAR field-packed DP over values: field x = least weight achieving value x.
-    # Items grouped by value; per class, prefix shifts take the k lightest weights.
+    # groups: value -> weights sorted ascending. Per class, prefix shifts take
+    # the k lightest weights.
     g = 0
-    for v in vs:
-        g = gcd(g, v)
+    for v in groups:
+        g = _gcd(g, v)
         if g == 1:
             break
     S = sumV
     if g > 1:
         S //= g
-        vs = [v // g for v in vs]
-    groups = {}
-    for w, v in zip(ws, vs):
-        if v in groups:
-            groups[v].append(w)
-        else:
-            groups[v] = [w]
-    INF = 1 << (sumW.bit_length() + 2)
-    F = sumW.bit_length() + 5
+        groups = {v // g: lst for v, lst in groups.items()}
+    F = sumW.bit_length() + 3
     if F < 8:
         F = 8
-    NF = S + 1
-    FM = (1 << F) - 1
-    MASK = (1 << (NF * F)) - 1
-    REP = MASK // FM
-    H = REP << (F - 1)
+    key = (S, F)
+    setup = _VAL_CACHE.get(key)
+    if setup is None:
+        NF = S + 1
+        FM = (1 << F) - 1
+        MASK = (1 << (NF * F)) - 1
+        REP = MASK // FM
+        INF = 1 << (F - 2)
+        setup = (MASK, REP, REP << (F - 1), FM, INF, INF * REP - INF, INF * REP)
+        _VAL_CACHE[key] = setup
+    MASK, REP, H, FM, INF, dp, INFREP = setup
     Fm1 = F - 1
-    dp = INF * REP - INF
     for v, lst in groups.items():
-        lst.sort()
         K = S // v
         if K > len(lst):
             K = len(lst)
-        sh = dp
-        repk = REP
-        pref = 0
         step = v * F
+        t = dp
         base = dp
+        shift = 0
+        lm = 0
+        stepmask = (1 << step) - 1
         for k in range(K):
-            pref += lst[k]
-            sh <<= step
-            repk = (repk << step) & MASK
-            cand = (sh + pref * repk + INF * (REP - repk)) & MASK
-            t = (cand | H) - base
-            m = ((t & H) >> Fm1) * FM
-            base = (base & m) | (cand & ~m)
+            t += lst[k] * REP
+            shift += step
+            lm = (lm << step) | stepmask
+            cand = ((t << shift) & MASK) | (INFREP & lm)
+            m = (((cand | H) - base) & H) >> Fm1
+            m *= FM
+            base = cand ^ ((base ^ cand) & m)
         dp = base
-    ge = ((dp | H) - (W + 1) * REP) & H
+    Wc = W if W < sumW else sumW
+    ge = ((dp | H) - (Wc + 1) * REP) & H
     le = H ^ ge
     return ((le.bit_length() - 1) // F) * g
 
 
 def mitm(ws, vs, W):
+    from bisect import bisect_right
+
     n = len(ws)
     h = n // 2
     pairs = [(0, 0)]
@@ -127,21 +134,66 @@ def mitm(ws, vs, W):
         v = vs[i]
         left += [(pw + w, pv + v) for pw, pv in left if pw + w <= W]
     ans = 0
-    lo_n = len(pws)
+    br = bisect_right
     for pw, pv in left:
-        rem = W - pw
-        lo = 0
-        hi = lo_n
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if pws[mid] <= rem:
-                lo = mid + 1
-            else:
-                hi = mid
-        cand = pv + pvs[lo - 1]
+        cand = pv + pvs[br(pws, W - pw) - 1]
         if cand > ans:
             ans = cand
     return ans
+
+
+def branch_bound(ws, vs, W, budget=30000):
+    # Exact DFS with fractional-knapsack upper bound; returns None when the
+    # node budget runs out so the caller can fall back to meet-in-the-middle.
+    from bisect import bisect_right
+
+    order = sorted(range(len(ws)), key=lambda i: vs[i] / ws[i], reverse=True)
+    sw = [ws[i] for i in order]
+    sv = [vs[i] for i in order]
+    n = len(sw)
+    cumw = [0] * (n + 1)
+    cumv = [0] * (n + 1)
+    for i in range(n):
+        cumw[i + 1] = cumw[i] + sw[i]
+        cumv[i + 1] = cumv[i] + sv[i]
+    # greedy incumbent
+    best = 0
+    rem = W
+    tot = 0
+    for i in range(n):
+        if sw[i] <= rem:
+            rem -= sw[i]
+            tot += sv[i]
+    best = tot
+    for v in sv:
+        if v > best:
+            best = v
+    br = bisect_right
+    stack = [(0, W, 0)]
+    nodes = 0
+    while stack:
+        i, rem, cur = stack.pop()
+        nodes += 1
+        if nodes > budget:
+            return None
+        if i >= n:
+            if cur > best:
+                best = cur
+            continue
+        # fractional bound over items i..n-1
+        k = br(cumw, cumw[i] + rem, i, n + 1) - 1
+        bound = cur + (cumv[k] - cumv[i])
+        if k < n:
+            left = rem - (cumw[k] - cumw[i])
+            if left > 0:
+                bound += (sv[k] * left + sw[k] - 1) // sw[k]
+        if bound <= best:
+            continue
+        # exclude branch pushed first so include is explored first
+        stack.append((i + 1, rem, cur))
+        if sw[i] <= rem:
+            stack.append((i + 1, rem - sw[i], cur + sv[i]))
+    return best
 
 
 def frontier_dp(ws, vs, W):
@@ -186,31 +238,36 @@ def solve_case(ws, vs, W, sumW, sumV):
         return 0
     if sumW <= W:
         return sumV
-    # cost model in rough limb-op units
     best = None
     best_cost = None
+    wgroups = None
+    vgroups = None
+    if W <= 2000000 or sumV <= 2000000:
+        wgroups = {}
+        vgroups = {}
+        for w, v in zip(ws, vs):
+            if w in wgroups:
+                wgroups[w].append(v)
+            else:
+                wgroups[w] = [v]
+            if v in vgroups:
+                vgroups[v].append(w)
+            else:
+                vgroups[v] = [w]
     if W <= 2000000:
-        # steps after weight grouping: sum min(cnt, W//w)
-        cnt = {}
-        for w in ws:
-            cnt[w] = cnt.get(w, 0) + 1
         steps = 0
-        for w, c in cnt.items():
+        for w, lst in wgroups.items():
             q = W // w
-            steps += c if c < q else q
-        F = sumV.bit_length() + 2
-        cost = steps * (W * F // 30 + 8)
+            steps += len(lst) if len(lst) < q else q
+        F = sumV.bit_length() + 1
         best = 0
-        best_cost = cost
+        best_cost = steps * (W * F // 30 + 8)
     if sumV <= 2000000:
-        cnt = {}
-        for v in vs:
-            cnt[v] = cnt.get(v, 0) + 1
         steps = 0
-        for v, c in cnt.items():
+        for v, lst in vgroups.items():
             q = sumV // v
-            steps += c if c < q else q
-        F = sumW.bit_length() + 5
+            steps += len(lst) if len(lst) < q else q
+        F = sumW.bit_length() + 3
         cost = steps * (sumV * F // 30 + 8)
         if best_cost is None or cost < best_cost:
             best = 1
@@ -221,11 +278,18 @@ def solve_case(ws, vs, W, sumW, sumV):
             best = 2
             best_cost = cost
     if best == 0:
-        return cap_dp(ws, vs, W, sumV)
+        for lst in wgroups.values():
+            lst.sort(reverse=True)
+        return cap_dp(wgroups, W, sumV)
     if best == 1:
-        return val_dp(ws, vs, W, sumV, sumW)
+        for lst in vgroups.values():
+            lst.sort()
+        return val_dp(vgroups, W, sumV, sumW)
     if best == 2:
-        return mitm(ws, vs, W)
+        ans = branch_bound(ws, vs, W)
+        if ans is None:
+            ans = mitm(ws, vs, W)
+        return ans
     # unreachable under the stated bounds; frontier DP stays exact and bounded
     return frontier_dp(ws, vs, W)
 
