@@ -1,20 +1,14 @@
 import os
+from bisect import bisect_right
+from math import gcd
 
 _CAP_CACHE = {}
 _VAL_CACHE = {}
 
 
 def cap_swar(ws, vs, W, sumV):
-    # SWAR field-packed DP over capacities: field c = best value with weight <= c.
-    # Field width F = bitlen(sumV)+1 keeps every field sum below 2**F (a field
-    # holds a processed-items subtotal plus at most the current class prefix,
-    # together at most sumV), so the guard bit at F-1 is free for the packed
-    # compare: d = (dp|H)-cand has the guard bit set exactly where dp >= cand,
-    # and cand + (d & sel) with sel the guard-expanded low mask is the max.
-    from math import gcd
-
     if len(ws) <= 20:
-        distinct = ws  # tiny case: per-item path, gcd cannot pay off
+        distinct = ws
         g = 1
     else:
         distinct = set(ws)
@@ -42,8 +36,6 @@ def cap_swar(ws, vs, W, sumV):
     Fm1 = F - 1
     dp = 0
     if len(distinct) * 2 < len(ws):
-        # Weight-class prefix shifts: steps = sum over classes of
-        # min(count, W // w), taking each class's best values first.
         groups = {}
         for w, v in zip(ws, vs):
             if w in groups:
@@ -77,12 +69,6 @@ def cap_swar(ws, vs, W, sumV):
 
 
 def val_swar(ws, vs, W, sumV, sumW):
-    # SWAR field-packed DP over values: field x = least weight achieving
-    # value x (INF where unachieved). F = bitlen(sumW)+3 leaves room for
-    # INF = 2**(F-2) plus any real weight below the guard bit. The packed
-    # min is base - (d & sel) with d = (base|H)-cand.
-    from math import gcd
-
     distinct = set(vs)
     g = 0
     for v in distinct:
@@ -149,13 +135,6 @@ def val_swar(ws, vs, W, sumV, sumW):
 
 
 def val_dc(ws, vs, W, sumV, sumW):
-    # Value DP by divide-and-conquer optimization. Per value class v with
-    # weights sorted ascending, taking k items costs the prefix sum P[k];
-    # P is convex, so the transition matrix dp[r+sv] + P[t-s] is Monge and
-    # its argmin is monotone in t: each residue class r (mod v) is filled
-    # in O((S/v) log) evaluations instead of one SWAR shift per item.
-    from math import gcd
-
     g = 0
     for v in set(vs):
         g = gcd(g, v)
@@ -187,7 +166,6 @@ def val_dc(ws, vs, W, sumV, sumW):
             tmax = (S - r) // v
             if tmax < 0:
                 continue
-            # D&C over t: ndp[r+tv] = min over s in [t-K, t] of dp[r+sv]+P[t-s]
             stack = [(0, tmax, 0, tmax)]
             while stack:
                 tlo, thi, slo, shi = stack.pop()
@@ -216,12 +194,11 @@ def val_dc(ws, vs, W, sumV, sumW):
 
 
 def bb(ws, vs, W, budget):
-    # Exact DFS branch-and-bound with a fractional-knapsack upper bound.
-    # Items are ordered by efficiency with an exact adjacent-inversion fix
-    # after the float sort, so the fractional fill is a true LP bound.
-    # Returns None when the node budget runs out; the caller falls back.
-    from bisect import bisect_right
-
+    # Branch-and-bound with reduced-cost core fixing + U2 bound.
+    # Items in exact efficiency order; the LP fill gives a break item k.
+    # An item whose flip penalty (LP reduced cost) exceeds the LP gap
+    # cannot flip in any solution beating the incumbent, so it is fixed;
+    # only the unfixed core goes to DFS. Returns None on budget exhaust.
     n = len(ws)
     ratios = [v / w for w, v in zip(ws, vs)]
     order = sorted(range(n), key=ratios.__getitem__, reverse=True)
@@ -247,41 +224,112 @@ def bb(ws, vs, W, budget):
     for i in range(n):
         cumw[i + 1] = cumw[i] + sw[i]
         cumv[i + 1] = cumv[i] + sv[i]
-    # Greedy incumbent, then a second greedy skipping the break item.
-    best = 0
-    rem = W
-    tot = 0
-    brk = -1
-    for i in range(n):
-        if sw[i] <= rem:
-            rem -= sw[i]
+    br = bisect_right
+    # Incumbent: greedy fill+refill, skip-break greedy, drop-refill.
+    k = br(cumw, W, 0, n + 1) - 1
+    best = cumv[k]
+    rem = W - cumw[k]
+    tot = best
+    r = rem
+    for i in range(k + 1, n):
+        if sw[i] <= r:
+            r -= sw[i]
             tot += sv[i]
-        elif brk < 0:
-            brk = i
-    best = tot
-    if brk >= 0:
-        rem = W
+    if tot > best:
+        best = tot
+    if k < n:
         tot = 0
+        r = W
         for i in range(n):
-            if i != brk and sw[i] <= rem:
-                rem -= sw[i]
+            if i != k and sw[i] <= r:
+                r -= sw[i]
                 tot += sv[i]
         if tot > best:
             best = tot
+        lo = k - 4
+        if lo < 0:
+            lo = 0
+        for d in range(k - 1, lo - 1, -1):
+            tot = cumv[d]
+            r = W - cumw[d]
+            for i in range(d + 1, n):
+                if sw[i] <= r:
+                    r -= sw[i]
+                    tot += sv[i]
+            if tot > best:
+                best = tot
     mv = max(sv)
     if mv > best:
         best = mv
-    br = bisect_right
-    # Root bound: if the fractional fill cannot beat the incumbent, done.
-    k = br(cumw, W, 0, n + 1) - 1
-    bound = cumv[k]
-    if k < n:
-        left = W - cumw[k]
-        if left > 0:
-            bound += (sv[k] * left + sw[k] - 1) // sw[k]
-    if bound <= best:
+    if k >= n:
         return best
-    stack = [(0, W, 0)]
+    # LP bound as exact fraction LPnum/sw[k]; gap = LP - best.
+    wk = sw[k]
+    vk = sv[k]
+    lpnum = cumv[k] * wk + rem * vk
+    if lpnum <= best * wk:
+        return best
+    # Fix items whose flip penalty >= gap (exact integer form):
+    # taken i<k: penalty*wk = sv[i]*wk - sw[i]*vk ; fix in if
+    #   lpnum - penalty*wk <= best*wk
+    # untaken j>k: penalty*wk = sw[j]*vk - sv[j]*wk ; fix out likewise.
+    gapw = lpnum - best * wk  # gap * wk, > 0
+    fixed_w = 0
+    fixed_v = 0
+    cw = []
+    cv = []
+    acw = cw.append
+    acv = cv.append
+    for i in range(k):
+        if sv[i] * wk - sw[i] * vk >= gapw:
+            fixed_w += sw[i]
+            fixed_v += sv[i]
+        else:
+            acw(sw[i])
+            acv(sv[i])
+    acw(wk)
+    acv(vk)
+    for j in range(k + 1, n):
+        if sw[j] * vk - sv[j] * wk < gapw:
+            acw(sw[j])
+            acv(sv[j])
+    cn = len(cw)
+    if cn > 500 or (cn > 120 and cn * 10 > n * 9):
+        return None
+    cW = W - fixed_w
+    # Core incumbent: greedy on core in efficiency order (core keeps the
+    # global order), plus the global incumbent projected on the core.
+    ccumw = [0] * (cn + 1)
+    ccumv = [0] * (cn + 1)
+    for i in range(cn):
+        ccumw[i + 1] = ccumw[i] + cw[i]
+        ccumv[i + 1] = ccumv[i] + cv[i]
+    ck = br(ccumw, cW, 0, cn + 1) - 1
+    cbest = ccumv[ck]
+    r = cW - ccumw[ck]
+    tot = cbest
+    for i in range(ck + 1, cn):
+        if cw[i] <= r:
+            r -= cw[i]
+            tot += cv[i]
+    if tot > cbest:
+        cbest = tot
+    proj = best - fixed_v
+    if proj > cbest:
+        cbest = proj
+    if ck >= cn:
+        return fixed_v + cbest
+    # Core root U2 bound.
+    left = cW - ccumw[ck]
+    t1 = 0
+    if ck + 1 < cn:
+        t1 = (cv[ck + 1] * left + cw[ck + 1] - 1) // cw[ck + 1]
+    t2 = 0
+    if ck > 0:
+        t2 = cv[ck] - ((cw[ck] - left) * cv[ck - 1] + cw[ck - 1] - 1) // cw[ck - 1]
+    if ccumv[ck] + (t1 if t1 > t2 else t2) <= cbest:
+        return fixed_v + cbest
+    stack = [(0, cW, 0)]
     pop = stack.pop
     app = stack.append
     nodes = 0
@@ -290,22 +338,28 @@ def bb(ws, vs, W, budget):
         nodes += 1
         if nodes > budget:
             return None
-        if i >= n:
-            if cur > best:
-                best = cur
+        if i >= cn:
+            if cur > cbest:
+                cbest = cur
             continue
-        k = br(cumw, cumw[i] + rem, i, n + 1) - 1
-        bound = cur + cumv[k] - cumv[i]
-        if k < n:
-            left = rem - (cumw[k] - cumw[i])
+        kk = br(ccumw, ccumw[i] + rem, i, cn + 1) - 1
+        bound = cur + ccumv[kk] - ccumv[i]
+        if kk < cn:
+            left = rem - (ccumw[kk] - ccumw[i])
             if left > 0:
-                bound += (sv[k] * left + sw[k] - 1) // sw[k]
-        if bound <= best:
+                t1 = 0
+                if kk + 1 < cn:
+                    t1 = (cv[kk + 1] * left + cw[kk + 1] - 1) // cw[kk + 1]
+                t2 = 0
+                if kk > i:
+                    t2 = cv[kk] - ((cw[kk] - left) * cv[kk - 1] + cw[kk - 1] - 1) // cw[kk - 1]
+                bound += t1 if t1 > t2 else t2
+        if bound <= cbest:
             continue
         app((i + 1, rem, cur))
-        if sw[i] <= rem:
-            app((i + 1, rem - sw[i], cur + sv[i]))
-    return best
+        if cw[i] <= rem:
+            app((i + 1, rem - cw[i], cur + cv[i]))
+    return fixed_v + cbest
 
 
 def mitm(ws, vs, W):
@@ -332,9 +386,6 @@ def mitm(ws, vs, W):
         w = ws[i]
         v = vs[i]
         left += [(pw + w, pv + v) for pw, pv in left if pw + w <= W]
-    # Two-pointer sweep instead of a bisect per left subset: left sorted by
-    # weight ascending makes W - pw descending, so the Pareto pointer only
-    # moves down.
     left.sort()
     ans = 0
     j = len(pws) - 1
@@ -349,8 +400,6 @@ def mitm(ws, vs, W):
 
 
 def frontier_dp(ws, vs, W):
-    # Pareto frontier of (weight, value) pairs no other pair beats; exact
-    # for any case, used only as a safe fallback outside the stated bounds.
     fw = [0]
     fv = [0]
     for w, v in zip(ws, vs):
@@ -390,50 +439,29 @@ def solve_case(ws, vs, W, sumW, sumV):
         return 0
     if sumW <= W:
         return sumV
-    # SWAR cost estimates (microsecond-scale units): steps ~ n, each step
-    # ~10 big-int passes over (fields * F) bits.
     cap_us = None
     val_us = None
     if W <= 2000000:
-        cap_us = n * ((W + 1) * (sumV.bit_length() + 1) * 0.00045 + 1.0)
+        cap_us = n * ((W + 1) * (sumV.bit_length() + 1) * 0.00030 + 0.35)
     if sumV <= 2000000:
-        val_us = n * ((sumV + 1) * (sumW.bit_length() + 3) * 0.00045 + 1.0)
+        val_us = n * ((sumV + 1) * (sumW.bit_length() + 3) * 0.00030 + 0.35)
     if cap_us is None:
         sw_us = val_us
     elif val_us is None or cap_us <= val_us:
         sw_us = cap_us
     else:
         sw_us = val_us
-    # Branch-and-bound first where it can win: uncorrelated cases close in
-    # a few hundred nodes, far under the SWAR cost; the node budget bounds
-    # the waste on correlated cases before the SWAR fallback.
-    if n <= 600:
+    if n <= 600 or (sw_us is not None and sw_us > 6000 and W >= 300):
         if sw_us is None:
-            budget = 15000 if n <= 36 else 3000
+            budget = 20000 if n <= 36 else 12000
         elif sw_us < 60:
             budget = 0
         elif sw_us < 3000:
-            budget = 1200
+            budget = 2000
         else:
-            budget = 2500
+            budget = 12000
         if budget and n > 36 and val_us is not None and val_us <= (cap_us if cap_us is not None else val_us) and sumV < 5000:
-            # Coarse small-integer values: value ties make the fractional
-            # bound prune almost nothing, so B&B explodes; value SWAR wins.
             budget = 0
-        if budget and n > 36:
-            # Strongly value-weight-correlated cases are subset-sum-like:
-            # the fractional bound stays weak deep in the tree. Bail to
-            # SWAR instead of burning the budget. (For n <= 36 B&B still
-            # beats meet-in-the-middle on most correlated cases.)
-            swv = sum(w * v for w, v in zip(ws, vs))
-            sww = sum(w * w for w in ws)
-            svv = sum(v * v for v in vs)
-            sxy = n * swv - sumW * sumV
-            if sxy > 0:
-                sxx = n * sww - sumW * sumW
-                syy = n * svv - sumV * sumV
-                if sxx > 0 and syy > 0 and sxy * sxy * 100 > 72 * sxx * syy:
-                    budget = 0
         if budget:
             ans = bb(ws, vs, W, budget)
             if ans is not None:
@@ -441,11 +469,8 @@ def solve_case(ws, vs, W, sumW, sumV):
     if sw_us is not None:
         if val_us is None or (cap_us is not None and cap_us <= val_us):
             return cap_swar(ws, vs, W, sumV)
-        # Value DP: D&C optimization wins when there are few value classes
-        # and many items per class (its cost grows with S * classes, the
-        # SWAR cost with steps * S * F).
         distinct_v = len(set(vs))
-        dc_us = sumV * distinct_v * 0.45
+        dc_us = sumV * distinct_v * 1.2
         if dc_us < val_us * 0.6:
             return val_dc(ws, vs, W, sumV, sumW)
         return val_swar(ws, vs, W, sumV, sumW)
@@ -457,37 +482,47 @@ def solve_case(ws, vs, W, sumW, sumV):
 def main():
     indir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
     outdir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    names = os.listdir(indir)
-    name = names[0]
+    name = os.listdir(indir)[0]
     with open(indir + "/" + name, "rb") as f:
         data = f.read()
     nums = list(map(int, data.split()))
     out = []
     if nums:
         i = 1
+        ap = out.append
         for _ in range(nums[0]):
             N = nums[i]
             W = nums[i + 1]
-            seg = nums[i + 2:i + 2 + 2 * N]
-            i += 2 + 2 * N
-            ws_all = seg[0::2]
-            if sum(ws_all) <= W:
-                # Every item fits (weights are >= 1, so each is usable).
-                out.append(str(sum(seg[1::2])))
-                continue
+            i += 2
             ws = []
             vs = []
             aw = ws.append
             av = vs.append
-            for w, v in zip(ws_all, seg[1::2]):
-                if w <= W and v:
-                    aw(w)
-                    av(v)
-            out.append(str(solve_case(ws, vs, W, sum(ws), sum(vs))))
-    os.makedirs(outdir, exist_ok=True)
+            sumW = 0
+            sumV = 0
+            for _ in range(N):
+                w = nums[i]
+                v = nums[i + 1]
+                i += 2
+                if w <= W:
+                    sumW += w
+                    sumV += v
+                    if v:
+                        aw(w)
+                        av(v)
+            if sumW <= W:
+                ap(str(sumV))
+            else:
+                ap(str(solve_case(ws, vs, W, sum(ws), sumV)))
+    try:
+        os.makedirs(outdir)
+    except FileExistsError:
+        pass
     stem = name[:-3] if name.endswith(".in") else name
-    with open(outdir + "/" + stem + ".out", "w") as f:
-        f.write("\n".join(out) + "\n")
+    fd = os.open(outdir + "/" + stem + ".out", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.write(fd, ("\n".join(out) + "\n").encode())
+    os.close(fd)
 
 
 main()
+os._exit(0)
